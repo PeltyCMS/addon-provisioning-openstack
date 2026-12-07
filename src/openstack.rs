@@ -1,8 +1,16 @@
-//! OpenStack-lite: Nova compute API with a pre-issued token
-//! (application credential token sent as `X-Auth-Token`). The server URL
-//! is the compute endpoint (e.g. `https://nova.example:8774/v2.1`).
-//! Keystone login and token refresh are not implemented (🟡).
+//! OpenStack Nova compute with optional Keystone v3 login.
+//!
+//! Auth modes:
+//! - **Pre-issued token** (default): `api_key` is sent as `X-Auth-Token` and
+//!   `base_url` is the Nova endpoint (`…/v2.1`).
+//! - **Keystone password**: set server `auth_url` (Identity `/v3`), `username`,
+//!   `project_id` (or `project_name` + `project_domain`), optional
+//!   `user_domain` (default `Default`). `api_key` is the user password;
+//!   each Nova call logs in first and uses `X-Subject-Token`.
+//! - **Application credential**: set `auth_url` and `application_credential_id`;
+//!   `api_key` is the credential secret.
 use pelty_provisioning::http::call_raw;
+use pelty_provisioning::http::call_raw_headers;
 use pelty_provisioning::http::Method;
 use pelty_provisioning::util::{gone_ok, hostname};
 use pelty_provisioning::{
@@ -14,19 +22,102 @@ use serde_json::{json, Value};
 #[derive(Default)]
 pub struct OpenStack;
 
+fn cfg_opt<'a>(v: &'a Value, key: &str) -> Option<&'a str> {
+    v.get(key)
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+}
+
+fn header<'a>(headers: &'a [(String, String)], name: &str) -> Option<&'a str> {
+    headers
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case(name))
+        .map(|(_, v)| v.as_str())
+}
+
+/// Resolve `X-Auth-Token`: Keystone login when `auth_url` is set, else the
+/// pre-issued token in `api_key`.
+async fn auth_token(server: &ServerConn) -> ProvisionResult<String> {
+    let Some(auth_url) = cfg_opt(&server.config, "auth_url") else {
+        return Ok(server.api_key.clone());
+    };
+    let keystone = ServerConn {
+        base_url: auth_url.trim_end_matches('/').to_string(),
+        api_key: server.api_key.clone(),
+        config: server.config.clone(),
+    };
+    let identity = if let Some(id) = cfg_opt(&server.config, "application_credential_id") {
+        json!({
+            "methods": ["application_credential"],
+            "application_credential": {
+                "id": id,
+                "secret": server.api_key,
+            }
+        })
+    } else {
+        let username = cfg_opt(&server.config, "username").ok_or_else(|| {
+            ProvisionError::Config("username required for Keystone password auth".into())
+        })?;
+        let domain = cfg_opt(&server.config, "user_domain").unwrap_or("Default");
+        json!({
+            "methods": ["password"],
+            "password": {
+                "user": {
+                    "name": username,
+                    "domain": { "name": domain },
+                    "password": server.api_key,
+                }
+            }
+        })
+    };
+    let scope = if let Some(pid) = cfg_opt(&server.config, "project_id") {
+        json!({ "project": { "id": pid } })
+    } else if let Some(pname) = cfg_opt(&server.config, "project_name") {
+        let pdom = cfg_opt(&server.config, "project_domain").unwrap_or("Default");
+        json!({ "project": { "name": pname, "domain": { "name": pdom } } })
+    } else if cfg_opt(&server.config, "application_credential_id").is_some() {
+        // Application credentials carry their own scope.
+        Value::Null
+    } else {
+        return Err(ProvisionError::Config(
+            "project_id or project_name required for Keystone auth".into(),
+        ));
+    };
+    let mut auth = json!({ "auth": { "identity": identity } });
+    if !scope.is_null() {
+        auth["auth"]["scope"] = scope;
+    }
+    let (_body, headers) = call_raw_headers(
+        &keystone,
+        Method::POST,
+        "/auth/tokens",
+        &[("accept", "application/json")],
+        Some(("application/json", auth.to_string())),
+    )
+    .await?;
+    header(&headers, "x-subject-token")
+        .map(str::to_string)
+        .ok_or_else(|| ProvisionError::Rejected {
+            status: 401,
+            message: "Keystone returned no X-Subject-Token".into(),
+        })
+}
+
 async fn nova(
     server: &ServerConn,
     method: Method,
     path: &str,
     body: Option<Value>,
 ) -> ProvisionResult<Value> {
+    let token = auth_token(server).await?;
     call_raw(
         server,
         method,
         path,
         &[
             ("accept", "application/json"),
-            ("x-auth-token", &server.api_key),
+            ("x-auth-token", &token),
             ("openstack-api-version", "compute 2.79"),
         ],
         body.map(|b| ("application/json", b.to_string())),
@@ -47,8 +138,16 @@ impl ProvisioningModule for OpenStack {
     fn info(&self) -> ModuleInfo {
         ModuleInfo {
             id: "openstack",
-            name: "OpenStack (Nova, token)",
-            server_fields: vec![],
+            name: "OpenStack (Nova + Keystone)",
+            server_fields: vec![
+                fld!("auth_url", "url", false),
+                fld!("username", "text", false),
+                fld!("user_domain", "text", false, "Default"),
+                fld!("project_id", "text", false),
+                fld!("project_name", "text", false),
+                fld!("project_domain", "text", false, "Default"),
+                fld!("application_credential_id", "text", false),
+            ],
             product_fields: vec![
                 fld!("flavor", "text", true),
                 fld!("image", "text", true),
