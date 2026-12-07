@@ -15,11 +15,13 @@
   ],
   "capabilities": {
     "http": [
-      "$server"
+      "$server",
+      "$setting:auth_url"
     ],
     "secrets": [
       "api_key"
     ]
   },
-  "settings": []
+  "settings": [],
+  "maturity": "mock"
 }
